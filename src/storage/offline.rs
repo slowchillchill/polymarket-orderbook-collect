@@ -4,7 +4,7 @@ use arrow_array::{BooleanArray, ListArray, StructArray};
 use arrow_select::filter::filter_record_batch;
 use rusqlite::params;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::BufWriter,
 };
 
@@ -87,8 +87,8 @@ pub fn rebuild(root: &Path) -> Result<Value> {
 #[derive(Default)]
 struct Audit {
     last: HashMap<(u32, u64), (u64, u32)>,
-    seen: HashMap<(u32, u64, String), i64>,
-    gaps: HashMap<u32, Vec<Boundary>>,
+    seen: HashMap<(u32, u64, String), Receipt>,
+    gaps: Boundaries,
     pending: HashSet<(u32, u64, String)>,
     by_asset: HashMap<String, HashSet<String>>,
     before_snapshot: u64,
@@ -98,24 +98,85 @@ struct Audit {
     books: HashMap<String, Replay>,
     applied: u64,
 }
-struct Boundary {
+
+#[derive(Clone, Copy)]
+struct Receipt {
+    sequence: u64,
+    ns: i64,
+}
+
+#[derive(Default)]
+struct Boundaries {
+    // Keyed by connection, epoch and frame. A damaged frame can have no
+    // order book rows, so also check the interval since the last snapshot.
+    damaged: BTreeMap<(u32, u64, u64), HashSet<String>>,
+    timed: HashMap<u32, Vec<TimedGap>>,
+}
+
+struct TimedGap {
     at: i64,
+    decode: bool,
     affected: HashSet<String>,
 }
-fn crosses(
-    gaps: &HashMap<u32, Vec<Boundary>>,
-    connection: u32,
-    asset: &str,
-    snapshot: i64,
-    received: i64,
-) -> bool {
-    gaps.get(&connection).is_some_and(|items| {
-        items.iter().any(|g| {
-            g.at > snapshot
-                && g.at <= received
-                && (g.affected.is_empty() || g.affected.contains(asset))
+
+impl Boundaries {
+    fn record(&mut self, v: &Value) {
+        let Some(connection) = v["connection_id"].as_u64() else {
+            return;
+        };
+        let connection = connection as u32;
+        let affected = v["asset_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned);
+        if v["error_type"] == "book_decode"
+            && let (Some(epoch), Some(seq)) = (
+                v["connection_epoch"].as_u64(),
+                v["receive_sequence"].as_u64(),
+            )
+        {
+            // Newly interrupted and already interrupted assets can share a frame.
+            self.damaged
+                .entry((connection, epoch, seq))
+                .or_default()
+                .extend(affected);
+        } else if let Some(at) = v["at_ns"].as_i64() {
+            self.timed.entry(connection).or_default().push(TimedGap {
+                at,
+                decode: v["reason"] == "undecodable book update",
+                affected: affected.collect(),
+            });
+        }
+    }
+
+    // Use the same closed frame interval for audit and replay. A snapshot
+    // checks its own frame. Legacy outages only have a receipt timestamp.
+    fn blocks(
+        &self,
+        (c, epoch): (u32, u64),
+        asset: &str,
+        snapshot: Receipt,
+        received: Receipt,
+    ) -> bool {
+        let affects = |ids: &HashSet<String>| ids.is_empty() || ids.contains(asset);
+        if !self.damaged.is_empty()
+            && self
+                .damaged
+                .range((c, epoch, snapshot.sequence)..=(c, epoch, received.sequence))
+                .any(|(_, ids)| affects(ids))
+        {
+            return true;
+        }
+        self.timed.get(&c).is_some_and(|items| {
+            items.iter().any(|g| {
+                (g.at > snapshot.ns || (g.decode && g.at == snapshot.ns))
+                    && g.at <= received.ns
+                    && affects(&g.affected)
+            })
         })
-    })
+    }
 }
 impl Audit {
     fn observe(&mut self, b: &RecordBatch) -> Result<()> {
@@ -135,29 +196,34 @@ impl Audit {
                     "nonmonotonic message in connection {c} epoch {epoch}: {last:?} then {order:?}"
                 );
             }
+            let received = Receipt {
+                sequence: order.0,
+                ns: ts.value(i),
+            };
             let market = string(b, "market_id", i)?;
-            let mut check =
-                |id: &str, snapshot: bool, delta: bool| -> Result<()> {
-                    if let Some(ids) = self.by_asset.get(id) {
-                        ensure!(ids.contains(market), "wrong market {market} for asset {id}");
-                    } else {
-                        self.unmapped += 1;
+            let mut check = |id: &str, snapshot: bool, delta: bool| -> Result<()> {
+                if let Some(ids) = self.by_asset.get(id) {
+                    ensure!(ids.contains(market), "wrong market {market} for asset {id}");
+                } else {
+                    self.unmapped += 1;
+                }
+                let key = (c, epoch, id.to_owned());
+                if snapshot {
+                    self.snapshots += 1;
+                    if !self.gaps.blocks((c, epoch), id, received, received) {
+                        self.seen.insert(key, received);
                     }
-                    let key = (c, epoch, id.to_owned());
-                    if snapshot {
-                        self.snapshots += 1;
-                        self.seen.insert(key, ts.value(i));
-                    } else if delta {
-                        self.deltas += 1;
-                        if self.seen.get(&key).is_none_or(|&snapshot| {
-                            crosses(&self.gaps, c, id, snapshot, ts.value(i))
-                        }) {
-                            self.before_snapshot += 1;
-                            self.pending.insert(key);
-                        }
+                } else if delta {
+                    self.deltas += 1;
+                    if self.seen.get(&key).is_none_or(|&snapshot| {
+                        self.gaps.blocks((c, epoch), id, snapshot, received)
+                    }) {
+                        self.before_snapshot += 1;
+                        self.pending.insert(key);
                     }
-                    Ok(())
-                };
+                }
+                Ok(())
+            };
             if !changes.is_null(i) {
                 let group = changes.value(i);
                 let values = group
@@ -345,36 +411,22 @@ fn verify_files(
                         let v: Value = serde_json::from_str(string(&b, "payload", i)?)?;
                         if kind == "gaps" {
                             if mid.is_none() || relevant_gap(&v, &ids) {
-                                gaps += 1;
-                                if deep
-                                    && let (Some(connection), Some(at)) =
-                                        (v["connection_id"].as_u64(), v["at_ns"].as_i64())
-                                {
-                                    let affected = v["asset_ids"]
-                                        .as_array()
-                                        .into_iter()
-                                        .flatten()
-                                        .filter_map(Value::as_str)
-                                        .map(str::to_owned)
-                                        .collect();
-                                    audit
-                                        .gaps
-                                        .entry(connection as u32)
-                                        .or_default()
-                                        .push(Boundary { at, affected });
+                                gaps += usize::from(v["continuation"] != true);
+                                if deep {
+                                    audit.gaps.record(&v);
                                 }
                             }
                             continue;
                         }
-                        let ready = [
-                            "first_snapshot_at",
-                            "first_snapshot_ns",
-                            "first_snapshot_at_ns",
-                        ]
-                        .iter()
-                        .any(|k| !v[*k].is_null())
-                            || v["snapshot_count"].as_u64().unwrap_or(0) > 0
-                            || v["snapshots"].as_u64().unwrap_or(0) > 0;
+                        let ready = match v.get("first_snapshot_ns") {
+                            Some(first) => !first.is_null(),
+                            None => {
+                                !v["first_snapshot_at"].is_null()
+                                    || !v["first_snapshot_at_ns"].is_null()
+                                    || v["snapshot_count"].as_u64().unwrap_or(0) > 0
+                                    || v["snapshots"].as_u64().unwrap_or(0) > 0
+                            }
+                        };
                         latest.insert(string(&b, "asset_id", i)?.to_owned(), ready);
                     }
                 }
@@ -581,7 +633,7 @@ fn export_files(
 
 /// Scoped, offline-only replay. Never apply updates from one connection era to another.
 struct Replay {
-    snapshot_ns: i64,
+    snapshot: Receipt,
     origin: (u32, u64),
     levels: HashMap<(bool, String), String>,
 }
@@ -604,14 +656,23 @@ impl Audit {
         let c = column::<UInt32Array>(batch, "connection_id")?;
         let epoch = column::<UInt64Array>(batch, "connection_epoch")?;
         let ts = column::<Int64Array>(batch, "received_timestamp_ns")?;
+        let seq = column::<UInt64Array>(batch, "receive_sequence")?;
         let bids = column::<ListArray>(batch, "bids")?;
         let asks = column::<ListArray>(batch, "asks")?;
         let changes = column::<ListArray>(batch, "price_changes")?;
         for i in 0..batch.num_rows() {
             let origin = (c.value(i), epoch.value(i));
+            let received = Receipt {
+                sequence: seq.value(i),
+                ns: ts.value(i),
+            };
             if !bids.is_null(i) {
+                let id = string(batch, "asset_id", i)?;
+                if self.gaps.blocks(origin, id, received, received) {
+                    continue;
+                }
                 let mut book = Replay {
-                    snapshot_ns: ts.value(i),
+                    snapshot: received,
                     origin,
                     levels: HashMap::new(),
                 };
@@ -627,8 +688,7 @@ impl Audit {
                         book.update(buy, price.value(n), size.value(n));
                     }
                 }
-                self.books
-                    .insert(string(batch, "asset_id", i)?.to_owned(), book);
+                self.books.insert(id.to_owned(), book);
             } else if !changes.is_null(i) {
                 let group = changes.value(i);
                 let rows = group
@@ -642,13 +702,9 @@ impl Audit {
                 for n in 0..rows.len() {
                     if let Some(book) = self.books.get_mut(asset.value(n))
                         && book.origin == origin
-                        && !crosses(
-                            &self.gaps,
-                            origin.0,
-                            asset.value(n),
-                            book.snapshot_ns,
-                            ts.value(i),
-                        )
+                        && !self
+                            .gaps
+                            .blocks(origin, asset.value(n), book.snapshot, received)
                     {
                         let buy = match side.value(n) {
                             "BUY" => true,

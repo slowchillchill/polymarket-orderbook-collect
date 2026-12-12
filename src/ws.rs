@@ -40,9 +40,56 @@ async fn request(socket: &mut Socket, req: SubscriptionRequest) -> Result<()> {
     send(socket, Message::text(serde_json::to_string(&req)?)).await
 }
 
+// The collector receives the decode verdict atomically with the frame, even
+// under queue pressure. Keep the public worker's Notice stream compatible.
+pub(crate) struct Delivery {
+    pub notice: Notice,
+    pub damaged: Option<Arc<Routes>>,
+}
+
+pub(crate) enum Output {
+    Collector(mpsc::Sender<Delivery>),
+    Notices(mpsc::Sender<Notice>),
+}
+
+impl Output {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Collector(tx) => tx.is_closed(),
+            Self::Notices(tx) => tx.is_closed(),
+        }
+    }
+
+    async fn send(&self, notice: Notice, damaged: Option<Arc<Routes>>) -> Result<()> {
+        match self {
+            Self::Collector(tx) => tx
+                .send(Delivery { notice, damaged })
+                .await
+                .map_err(|_| anyhow::anyhow!("collector stopped")),
+            Self::Notices(tx) => {
+                if damaged.is_some()
+                    && let Notice::Frame(f) = &notice
+                {
+                    tx.send(Notice::Gap {
+                        connection_id: f.connection_id,
+                        asset_ids: Vec::new(),
+                        reason: "undecodable book update".into(),
+                        at_ns: f.received_timestamp_ns,
+                    })
+                    .await
+                    .map_err(|_| anyhow::anyhow!("collector stopped"))?;
+                }
+                tx.send(notice)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("collector stopped"))
+            }
+        }
+    }
+}
+
 struct Worker {
     id: u32,
-    output: mpsc::Sender<Notice>,
+    output: Output,
     targets: watch::Receiver<Vec<Market>>,
     save_raw: bool,
     budget: Arc<Semaphore>,
@@ -52,7 +99,7 @@ struct Worker {
 
 #[derive(Default)]
 struct Session {
-    routes: Routes,
+    routes: Arc<Routes>,
     waiting: HashMap<String, Instant>,
     sequence: u64,
     epoch: u64,
@@ -60,10 +107,7 @@ struct Session {
 
 impl Worker {
     async fn notify(&self, notice: Notice) -> Result<()> {
-        self.output
-            .send(notice)
-            .await
-            .map_err(|_| anyhow::anyhow!("collector stopped"))
+        self.output.send(notice, None).await
     }
 
     async fn gap(&self, assets: Vec<String>, reason: String, at_ns: i64) -> Result<()> {
@@ -120,7 +164,7 @@ impl Worker {
             }
             request(socket, SubscriptionRequest::market_unsubscribe(remove)).await?;
         }
-        session.routes = next;
+        session.routes = Arc::new(next);
         Ok(true)
     }
 
@@ -171,11 +215,7 @@ impl Worker {
             )))
             .await?;
         }
-        if diagnostics.gap {
-            self.gap(Vec::new(), "undecodable book update".into(), received_ns)
-                .await?;
-        }
-        if !session.waiting.is_empty() {
+        if !diagnostics.gap && !session.waiting.is_empty() {
             for event in &frame.events {
                 if event.event_type == "book"
                     && let Some(id) = &event.asset_id
@@ -192,7 +232,10 @@ impl Worker {
         let bytes = u32::try_from(n * 4 + 512 * frame.events.len() + 128)?;
         timeout(QUEUE_WAIT, async {
             frame.permit = Some(self.budget.clone().acquire_many_owned(bytes).await?);
-            self.notify(Notice::Frame(frame)).await
+            // The desired catalog may change before the collector drains this
+            // message. Retain its original routes only on a decode gap.
+            let damaged = diagnostics.gap.then(|| Arc::clone(&session.routes));
+            self.output.send(Notice::Frame(frame), damaged).await
         })
         .await
         .context("event queue saturated")??;
@@ -319,6 +362,25 @@ pub async fn worker(
     transport: NetworkTransport,
     targets: watch::Receiver<Vec<Market>>,
     output: mpsc::Sender<Notice>,
+    save_raw: bool,
+    budget: Arc<Semaphore>,
+) -> Result<()> {
+    run_worker(
+        id,
+        transport,
+        targets,
+        Output::Notices(output),
+        save_raw,
+        budget,
+    )
+    .await
+}
+
+pub(crate) async fn run_worker(
+    id: u32,
+    transport: NetworkTransport,
+    targets: watch::Receiver<Vec<Market>>,
+    output: Output,
     save_raw: bool,
     budget: Arc<Semaphore>,
 ) -> Result<()> {

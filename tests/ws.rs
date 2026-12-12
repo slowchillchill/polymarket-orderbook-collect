@@ -252,6 +252,17 @@ async fn missing_snapshot_is_per_asset_and_silence_is_not_failure() {
         .await
         .unwrap();
     assert!(matches!(h.notice().await, Notice::Frame(_)));
+    // The legal sibling is archived with its original index and wire bytes,
+    // but it must not remove 102 from the initial snapshot timer.
+    let mixed = json!([{"event_type":"price_change"}, book(1, 102)]).to_string();
+    s.send(Message::text(mixed.clone())).await.unwrap();
+    assert!(matches!(h.notice().await, Notice::Error(_)));
+    assert!(matches!(h.notice().await, Notice::Gap { .. }));
+    let Notice::Frame(frame) = h.notice().await else {
+        panic!("missing damaged frame")
+    };
+    assert_eq!(frame.events[0].message_index, 1);
+    assert_eq!(frame.raw.as_deref(), Some(mixed.as_bytes()));
     for i in 1..=3 {
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(10)).await;

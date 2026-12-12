@@ -143,11 +143,11 @@ impl Job {
         let mut workers = tokio::task::JoinSet::new();
         for i in 0..rt.max_connections {
             let (tx, watch) = watch::channel(vec![]);
-            workers.spawn(ws::worker(
+            workers.spawn(ws::run_worker(
                 i as u32,
                 self.transport.clone(),
                 watch,
-                out.clone(),
+                ws::Output::Collector(out.clone()),
                 self.storage.save_raw,
                 budget.clone(),
             ));
@@ -211,7 +211,7 @@ impl Job {
         let mut resolved = HashSet::new();
         enum Wake {
             End(&'static str),
-            Data(Option<Notice>),
+            Data(Option<ws::Delivery>),
             Directory(Option<Vec<Market>>),
             Tick,
         }
@@ -243,11 +243,11 @@ impl Job {
                 match wake {
                     Wake::End(end) => reason = Some(end),
                     Wake::Data(rec) => {
-                        let Some(n) = rec else {
+                        let Some(ws::Delivery { notice, damaged }) = rec else {
                             ensure!(reason.is_some(), "all workers stopped unexpectedly");
                             break;
                         };
-                        match n {
+                        match notice {
                             Notice::Frame(f) => {
                                 for e in &f.events {
                                     if e.event_type == "market_resolved" {
@@ -255,7 +255,7 @@ impl Job {
                                         let _ = hint.try_send(true);
                                     }
                                 }
-                                q.observe(&f);
+                                q.observe(&f, damaged.map(|routes| routes.asset_ids()));
                                 let at = f.received_timestamp_ns;
                                 peak = peak.max((rt.queue_memory_mib << 20) - budget.available_permits());
                                 enqueue(&writer, Input::Frame(f)).await?;
@@ -373,7 +373,7 @@ impl Job {
                 return Err(err);
             }
         };
-        let missing = q.had_targets && q.snapshots == 0;
+        let missing = q.had_targets && !q.had_baseline;
         let end = if missing || metrics["rows"] != q.events || result.is_err() {
             "failed"
         } else {
@@ -385,7 +385,7 @@ impl Job {
         result?;
         ensure!(
             !missing,
-            "no initial order book was received for any selected asset"
+            "no initial usable order book was received for any selected asset"
         );
         ensure!(metrics["rows"] == q.events, "writer count mismatch");
         Ok(report)

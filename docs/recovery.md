@@ -9,16 +9,29 @@ are not declared disconnected simply because the bid and ask did not change.
 | Transient directory failure | Retain the last complete catalog for an unchanged selector |
 | WebSocket close or heartbeat timeout | Record a gap and reconnect only that worker |
 | Missing initial book | Mark the affected asset after the wait threshold |
-| Bad update inside an array | Count the error, keep good siblings and flag affected continuity |
+| Damaged order book message | Keep decodable events and optional raw text, invalidate the books on that connection |
 | Queue timeout | Record the interruption and reconnect |
 | Writer failure | Report the error and stop the job |
 | Interrupted publication | Recover a completed file or quarantine the unfinished tail on restart |
 
 Repeated connection failures during a single open outage do not create
-additional asset intervals. The interval ends at the next snapshot. If the
+additional asset intervals. The interval ends at the next clean snapshot. If the
 asset is removed or recording stops first, its coverage contains the measured
 duration to that point and an unresolved marker. A gap record contains the
 connection and affected assets. It is not a list of all missing price levels.
+
+A malformed book update prevents every book in that WebSocket message from
+establishing a baseline, even if a book follows the error in the array. An
+isolated trade parse error does not invalidate the book. Other connections
+continue normally. The collector waits for a clean snapshot per asset without
+forcing a reconnect. If a job with targets never receives any usable snapshot,
+it exits with an error even if it archived some books.
+
+[Decode gap markers](data-format.md#replaying-a-book) are published with the
+regular quality reports and at orderly shutdown. A concurrent reader may see
+events before their gap markers. A crash before the report can leave this
+information unavailable. For a complete check of published quality reports,
+run verification after an orderly stop.
 
 Use the same dataset directory and selection after a restart. The collector
 reads pending publication intents and the previous active selection, then

@@ -43,15 +43,22 @@ Do not interpret their difference as pure network delay.
 
 ## Replaying a book
 
-1. Select a market and outcome. Load a `book` snapshot for that asset.
+1. Select a market and outcome. Read the relevant gap records, then load
+   a `book` snapshot from a clean message for that asset.
 2. Replace both sides whenever a new full snapshot arrives. Apply subsequent
    `price_change` entries for this asset in order. `BUY` updates bids, `SELL`
    updates asks. Set the level to the reported size and remove a zero-size level.
 3. Use `tick_size_change`, `best_bid_ask`, `last_trade_price`, `new_market` and
    `market_resolved` as separate observations. A trade does not independently
    decrement the stored depth.
-4. After a gap, wait for another snapshot. A snapshot can start a new continuous
-   interval. Intermediate events cannot be recovered from it.
+4. When a gap has `error_type` set to `book_decode`, skip **all** snapshots
+   and price changes for the affected assets in that message, regardless of
+   `message_index`. Match on `connection_id`, `connection_epoch` and
+   `receive_sequence`. The message may have no order book rows at all.
+   Even when timestamps tie, a higher sequence in the same connection
+   lifetime identifies a later message.
+5. After a gap, wait for each asset's next clean snapshot. A snapshot starts
+   a new continuous interval. Intermediate events cannot be recovered from it.
 
 ## Directory and quality records
 
@@ -71,6 +78,19 @@ For point-in-time research use the latest version observed at or before the
 decision. Coverage rows are cumulative snapshots within a tracking period.
 Summing consecutive coverage snapshots double counts messages. One gap can
 affect many assets. An asset can be quiet and still have a working subscription.
+
+Coverage `snapshot_count` and stream `snapshots` count observed books, including
+decodable books from damaged messages. A null `first_snapshot_ns` means no
+usable snapshot has arrived during this tracking period. `ready` describes
+current continuity. Replay reports the depth of the last usable book and
+does not apply updates while the asset is waiting for a new snapshot.
+
+A gap with `continuation: true` locates another damaged book inside an existing
+outage. Include it in replay checks and exclude it from `known_gaps` counts.
+An older decode gap without a frame position uses `at_ns`. Treat a snapshot
+at that exact timestamp as ambiguous and wait for a later snapshot. Readers
+that only understand time-based gaps cannot reliably replay newly recorded
+damaged messages. The Parquet columns are unchanged.
 
 ## Optional original messages
 

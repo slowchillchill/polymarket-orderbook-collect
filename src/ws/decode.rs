@@ -38,6 +38,10 @@ impl Routes {
         Ok(table)
     }
 
+    pub(crate) fn asset_ids(&self) -> Vec<String> {
+        self.assets.keys().map(U256::to_string).collect()
+    }
+
     fn matches(&self, token: &str, condition: B256) -> Result<bool> {
         let Some(expected) = self.assets.get(&token.parse::<U256>()?) else {
             // A late message for an asset just removed from the subscription.
