@@ -49,6 +49,13 @@ Restart discovery to refresh the active subscription set after rebuilding.
 
 ## Offline checks and exports
 
+Each check or export takes one read-only snapshot of the SQLite index. It
+copies the matching file entries and any required market or pending-file
+information, then closes the database before opening Parquet files or writing
+output. The list uses memory proportional to the number of matching files.
+The writer can commit while the reader scans those immutable files. Run the
+command again to include files committed after the snapshot.
+
 - `pm-collect verify ./data` compares indexed file sizes and row counts with
   Parquet metadata and reports recorded gaps and missing initial snapshots.
 - `pm-collect verify ./data --deep` also decodes the stored columns, checks

@@ -197,6 +197,59 @@ fn ranged(b: &RecordBatch, id: Option<&str>, from: i64, to: i64) -> Result<Recor
     }));
     Ok(filter_record_batch(b, &mask)?)
 }
+
+struct IndexedFile {
+    path: String,
+    kind: String,
+    rows: i64,
+    bytes: i64,
+}
+
+struct VerifyPlan {
+    mid: Option<String>,
+    files: Vec<IndexedFile>,
+    pending: i64,
+}
+
+// Keep only owned index entries. No SQLite cursor or transaction may span file I/O.
+fn verify_plan(root: &Path, slug: Option<&str>, from_ms: i64, to_ms: i64) -> Result<VerifyPlan> {
+    let mut db = index::read_db(root)?;
+    let tx = db.transaction()?;
+    let mid: Option<String> = match slug {
+        Some(slug) => Some(
+            tx.query_row(
+                "SELECT id FROM markets WHERE slug=? ORDER BY observed_ms DESC LIMIT 1",
+                [slug],
+                |r| r.get(0),
+            )
+            .context("market unavailable in local index")?,
+        ),
+        None => None,
+    };
+    let sql = "SELECT path,kind,rows,bytes FROM files
+        WHERE (kind<>'orderbook' OR (end_ms>=?1 AND start_ms<?2))
+          AND (?3 IS NULL OR kind='gaps' OR path IN (SELECT path FROM market_files WHERE id=?3))
+        ORDER BY CASE WHEN kind='assets' THEN 0 WHEN kind='gaps' THEN 1 ELSE 2 END,substr(path,-27),path";
+    let files = tx
+        .prepare(sql)?
+        .query_map(params![from_ms, to_ms, mid], |row| {
+            Ok(IndexedFile {
+                path: row.get(0)?,
+                kind: row.get(1)?,
+                rows: row.get(2)?,
+                bytes: row.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let pending = tx.query_row("SELECT count(*) FROM pending", [], |r| r.get(0))?;
+    tx.commit()?;
+    Ok(VerifyPlan {
+        mid,
+        files,
+        pending,
+    })
+}
+
 /// Event ranges are half open. Read all versions of matching asset mappings,
 /// including versions observed before the first requested event.
 pub fn verify_scope(
@@ -207,44 +260,41 @@ pub fn verify_scope(
     to_ms: i64,
 ) -> Result<Value> {
     ensure!(from_ms < to_ms, "empty time range");
-    let db = index::read_db(root)?;
-    let mut scanned = 0usize;
+    let plan = verify_plan(root, slug, from_ms, to_ms)?;
+    verify_files(root, deep, slug, from_ms, to_ms, plan)
+}
+
+fn verify_files(
+    root: &Path,
+    deep: bool,
+    slug: Option<&str>,
+    from_ms: i64,
+    to_ms: i64,
+    plan: VerifyPlan,
+) -> Result<Value> {
+    let VerifyPlan {
+        mid,
+        files,
+        pending,
+    } = plan;
+    let scanned = files.len();
     let mut rows = 0usize;
     let mut audit = Audit::default();
     let mut gaps = 0usize;
     let mut latest: HashMap<String, bool> = HashMap::new();
     let mut ids = HashSet::new();
-    let mid: Option<String> = match slug {
-        Some(slug) => Some(
-            db.query_row(
-                "SELECT id FROM markets WHERE slug=? ORDER BY observed_ms DESC LIMIT 1",
-                [slug],
-                |r| r.get(0),
-            )
-            .context("market unavailable in local index")?,
-        ),
-        None => None,
-    };
     let scoped = mid.is_some() || from_ms != i64::MIN || to_ms != i64::MAX;
-    let mut query = db.prepare(
-        "SELECT path,kind,rows,bytes FROM files
-        WHERE (kind<>'orderbook' OR (end_ms>=?1 AND start_ms<?2))
-          AND (?3 IS NULL OR kind='gaps' OR path IN (SELECT path FROM market_files WHERE id=?3))
-        ORDER BY CASE WHEN kind='assets' THEN 0 WHEN kind='gaps' THEN 1 ELSE 2 END,substr(path,-27),path",
-    )?;
-    let mut cursor = query.query(params![from_ms, to_ms, mid])?;
-    while let Some(row) = cursor.next()? {
-        let rel: String = row.get(0)?;
-        let kind: String = row.get(1)?;
+    for file in files {
+        let rel = file.path;
+        let kind = file.kind;
         let path = index::safe(root, &rel)?;
         let facts = Facts::from_file(&path).with_context(|| format!("verify {rel}"))?;
         ensure!(
-            facts.rows as i64 == row.get::<_, i64>(2)?
+            facts.rows as i64 == file.rows
                 && facts.kind == kind
-                && fs::metadata(&path)?.len() as i64 == row.get::<_, i64>(3)?,
+                && fs::metadata(&path)?.len() as i64 == file.bytes,
             "file differs from index: {rel}"
         );
-        scanned += 1;
         let contextual = matches!(kind.as_str(), "coverage" | "gaps");
         if !(deep || contextual || scoped && matches!(kind.as_str(), "orderbook" | "assets")) {
             if kind == "orderbook" {
@@ -333,7 +383,6 @@ pub fn verify_scope(
         }
         ensure!(decoded == facts.rows, "decoded row mismatch: {rel}");
     }
-    let pending = db.query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, i64>(0))?;
     let mut result = json!({"files":scanned,"rows":rows,"deep":deep,"known_gaps":gaps,"pending_files":pending,
         "coverage_assets":latest.len(),"missing_initial_snapshots":latest.values().filter(|&&x|!x).count()});
     if scoped {
@@ -358,6 +407,48 @@ fn relevant_gap(v: &Value, assets: &HashSet<String>) -> bool {
                 .any(|id| assets.contains(id))
     })
 }
+
+struct ExportPlan {
+    id: String,
+    body: String,
+    paths: Vec<String>,
+    auxiliary: Vec<(String, String)>,
+}
+
+fn export_plan(root: &Path, slug: &str, from_ms: i64, to_ms: i64) -> Result<ExportPlan> {
+    let mut db = index::read_db(root)?;
+    let tx = db.transaction()?;
+    let (id, body): (String, String) = tx
+        .query_row(
+            "SELECT id,body FROM markets WHERE slug=? ORDER BY observed_ms DESC LIMIT 1",
+            [slug],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .context("market unavailable in local index")?;
+    let sql = "SELECT path FROM files JOIN market_files USING(path)
+        WHERE id=?1 AND kind='orderbook' AND end_ms>=?2 AND start_ms<?3
+        ORDER BY substr(path,-27),path";
+    let paths = tx
+        .prepare(sql)?
+        .query_map(params![id, from_ms, to_ms], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let sql = "SELECT kind,path FROM files
+        WHERE (kind IN ('markets','coverage') AND path IN (SELECT path FROM market_files WHERE id=?))
+           OR kind='gaps'
+        ORDER BY kind DESC,start_ms,path";
+    let auxiliary = tx
+        .prepare(sql)?
+        .query_map([&id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    tx.commit()?;
+    Ok(ExportPlan {
+        id,
+        body,
+        paths,
+        auxiliary,
+    })
+}
+
 // Execute the filter against the file index first. Arrow filtering preserves list nesting.
 pub fn export(
     root: &Path,
@@ -368,14 +459,24 @@ pub fn export(
     jsonl: bool,
 ) -> Result<Value> {
     ensure!(from_ms < to_ms, "empty time range");
-    let db = index::read_db(root)?;
-    let (id, body): (String, String) = db
-        .query_row(
-            "SELECT id,body FROM markets WHERE slug=? ORDER BY observed_ms DESC LIMIT 1",
-            [slug],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .context("market unavailable in local index")?;
+    let plan = export_plan(root, slug, from_ms, to_ms)?;
+    export_files(root, from_ms, to_ms, out, jsonl, plan)
+}
+
+fn export_files(
+    root: &Path,
+    from_ms: i64,
+    to_ms: i64,
+    out: &Path,
+    jsonl: bool,
+    plan: ExportPlan,
+) -> Result<Value> {
+    let ExportPlan {
+        id,
+        body,
+        paths,
+        auxiliary,
+    } = plan;
     let market: Market = serde_json::from_str(&body)?;
     let mut assets: HashSet<String> = market.outcomes.iter().map(|a| a.asset_id.clone()).collect();
     let data_name = if jsonl {
@@ -390,10 +491,6 @@ pub fn export(
             "output already exists: {name}"
         );
     }
-    let mut q=db.prepare("SELECT path FROM files JOIN market_files USING(path) WHERE id=?1 AND kind='orderbook' AND end_ms>=?2 AND start_ms<?3 ORDER BY substr(path,-27),path")?;
-    let paths = q
-        .query_map(params![id, from_ms, to_ms], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut count = 0usize;
     let mut parquet: Option<ArrowWriter<File>> = None;
     let mut lines: Option<BufWriter<File>> = None;
@@ -435,11 +532,7 @@ pub fn export(
     }
     let mut versions = BufWriter::new(File::create_new(out.join("metadata.jsonl"))?);
     let mut quality = BufWriter::new(File::create_new(out.join("quality.jsonl"))?);
-    let mut q=db.prepare("SELECT kind,path FROM files WHERE (kind IN ('markets','coverage') AND path IN (SELECT path FROM market_files WHERE id=?)) OR kind='gaps' ORDER BY kind DESC,start_ms,path")?;
-    let mut cursor = q.query([id.as_str()])?;
-    while let Some(row) = cursor.next()? {
-        let kind: String = row.get(0)?;
-        let path: String = row.get(1)?;
+    for (kind, path) in auxiliary {
         for b in reader(&index::safe(root, &path)?)? {
             let b = b?;
             for i in 0..b.num_rows() {
@@ -575,4 +668,107 @@ fn text_field<'a>(rows: &'a StructArray, field: &str) -> Result<&'a StringArray>
     rows.column_by_name(field)
         .and_then(|a| a.as_any().downcast_ref())
         .with_context(|| format!("missing field {field}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Event, Outcome};
+    use std::{sync::mpsc, thread};
+    use tempfile::tempdir;
+
+    fn frame(seq: u64) -> Frame {
+        Frame {
+            receive_sequence: seq,
+            events: vec![Event {
+                market_id: "m".into(),
+                asset_id: Some("a".into()),
+                event_type: "book".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn publish(writer: &mut Storage, seq: u64) -> Result<()> {
+        writer.metadata(&[Market {
+            id: "m".into(),
+            slug: "test".into(),
+            question: seq.to_string(),
+            outcomes: vec![Outcome {
+                asset_id: "a".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }])?;
+        writer.write(vec![frame(seq)])?;
+        writer.seal()?;
+        writer.quality(&json!({
+            "coverage":[{"market_id":"m","asset_id":"a","snapshot_count":seq}],
+            "gaps":[{"reason":"test"}]
+        }))
+    }
+
+    fn check_export(out: &Path, versions: usize) -> Result<()> {
+        let body: Market = serde_json::from_reader(File::open(out.join("market.json"))?)?;
+        assert_eq!(body.question, versions.to_string());
+        for (name, count) in [
+            ("orderbook", versions),
+            ("metadata", versions),
+            ("quality", 2 * versions),
+        ] {
+            let lines = fs::read_to_string(out.join(format!("{name}.jsonl")))?;
+            assert_eq!(lines.lines().count(), count, "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn offline_scans_release_the_index_and_keep_their_original_file_sets() -> Result<()> {
+        let tmp = tempdir()?;
+        let root = tmp.path();
+        let mut writer = Storage::open(root, &StorageConfig::default())?;
+        writer.db.busy_timeout(Duration::ZERO)?;
+        publish(&mut writer, 1)?;
+
+        thread::scope(|scope| -> Result<()> {
+            let (ready, wait_ready) = mpsc::channel();
+            let (resume, wait_resume) = mpsc::channel();
+            let reader = scope.spawn(move || -> Result<()> {
+                let light = verify_plan(root, None, i64::MIN, i64::MAX)?;
+                let deep = verify_plan(root, Some("test"), 0, 1)?;
+                let export = export_plan(root, "test", 0, 1)?;
+                ready.send(())?;
+                wait_resume.recv_timeout(Duration::from_secs(5))?;
+
+                let plain = verify_files(root, false, None, i64::MIN, i64::MAX, light)?;
+                let audit = verify_files(root, true, Some("test"), 0, 1, deep)?;
+                assert_eq!(audit["deep_audit"]["snapshots"], 1);
+                for report in [plain, audit] {
+                    assert_eq!(report["rows"], 1);
+                    assert_eq!(report["pending_files"], 0);
+                    assert_eq!(report["known_gaps"], 1);
+                }
+                let out = root.join("first");
+                export_files(root, 0, 1, &out, true, export)?;
+                check_export(&out, 1)
+            });
+
+            // Commit on another connection before the reader opens any Parquet file.
+            wait_ready.recv_timeout(Duration::from_secs(5))?;
+            publish(&mut writer, 2)?;
+            writer.write(vec![frame(3)])?; // Leave a pending file for the next scan.
+            resume.send(())?;
+            reader.join().unwrap()
+        })?;
+
+        let fresh = verify(root, true)?;
+        assert_eq!(fresh["rows"], 2);
+        assert_eq!(fresh["pending_files"], 1);
+        assert_eq!(fresh["known_gaps"], 2);
+        let out = root.join("second");
+        export(root, "test", 0, 1, &out, true)?;
+        check_export(&out, 2)?;
+        writer.finish()
+    }
 }
