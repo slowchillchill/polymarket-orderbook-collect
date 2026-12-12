@@ -213,7 +213,7 @@ async fn partial_pagination_does_not_replace_known_target_and_another_scope_upda
     let dir=directory(|req,i|{
         if req.starts_with("/markets/slug/single") {
             let mut single=market(3,"single");
-            single["orderMinSize"]=if i<=3{json!(5)}else{json!(10)};
+            single["orderMinSize"]=json!(match i {1..=3 => 5,4..=6 => 10,_ => 20});
             return (200,single);
         }
         assert!(req.contains("tag_slug=weather"));
@@ -242,6 +242,12 @@ async fn partial_pagination_does_not_replace_known_target_and_another_scope_upda
     assert_eq!(second[0], first[0]);
     assert_eq!(second[1].minimum_order_size.as_deref(), Some("10"));
     assert_eq!(d.warnings().len(), 1);
+    d.invalidate();
+    let third = d.refresh().await.unwrap();
+    assert_eq!(third[0], first[0]);
+    assert_eq!(third[1].minimum_order_size.as_deref(), Some("20"));
+    assert_eq!(dir.count(), 7);
+    assert!(d.warnings().is_empty());
 }
 
 #[tokio::test]
@@ -389,4 +395,136 @@ async fn custom_rule_requires_all_filters_and_accepts_any_requested_market_type(
         rows.iter()
             .all(|m| m.selected && m.reason == "game_start_unknown")
     );
+}
+
+// Advance the cache clock between calls, keeping loopback I/O on a running clock.
+async fn advance_seconds(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn rejected_cursor_restarts_at_first_page_after_each_cooldown() {
+    let dir = directory(|req, i| {
+        assert_eq!(req.contains("after_cursor=opaque"), matches!(i, 3 | 5 | 7));
+        match i {
+            1 => (200, json!({"markets":[market(1, "a")]})),
+            3 | 5 => (400, Value::Null),
+            7 => (200, json!({"markets":[market(3, "c")]})),
+            _ => (
+                200,
+                json!({"markets":[market(2, "b")],"next_cursor":"opaque"}),
+            ),
+        }
+    })
+    .await;
+    let mut shared = rule("all", "");
+    shared.name = "shared".into();
+    let mut d = dir.client(vec![rule("all", ""), shared], vec![]);
+    d.set_refresh_seconds(40);
+    let first = d.refresh().await.unwrap();
+    assert_eq!(first[0].slug, "a");
+    assert_eq!(first[0].sources.len(), 2);
+    d.invalidate();
+    for calls in [3, 5] {
+        assert_eq!(d.refresh().await.unwrap(), first);
+        assert_eq!(dir.count(), calls);
+        let warning = d.warnings().join(" ");
+        assert!(warning.contains("shared") && warning.contains("HTTP 400"));
+        assert!(warning.contains("keeping previous directory") && warning.contains("40s"));
+        assert!(!warning.contains("opaque"));
+        advance_seconds(30).await;
+        for _ in 0..2 {
+            d.invalidate();
+            assert_eq!(d.refresh().await.unwrap(), first);
+            assert_eq!(dir.count(), calls);
+        }
+        advance_seconds(10).await;
+    }
+    let next = d.refresh().await.unwrap();
+    assert_eq!(
+        next.iter().map(|m| m.slug.as_str()).collect::<Vec<_>>(),
+        ["b", "c"]
+    );
+    assert!(d.warnings().is_empty());
+    assert_eq!(dir.count(), 7);
+    assert_eq!(d.refresh().await.unwrap(), next);
+    assert_eq!(dir.count(), 7);
+}
+
+#[tokio::test]
+async fn rejected_cursor_without_complete_directory_never_publishes_partial_results() {
+    let dir = directory(|req, _| {
+        if req.contains("after_cursor=") {
+            (400, Value::Null)
+        } else {
+            (
+                200,
+                json!({"events":[{"markets":[market(1,"partial")]}],"nextCursor":"opaque"}),
+            )
+        }
+    })
+    .await;
+    let mut d = dir.client(vec![rule("tag", "weather")], vec![]);
+    let err = d.refresh().await.unwrap_err();
+    assert_eq!(err.downcast_ref::<HttpStatus>().unwrap().0, 400);
+    let text = format!("{err:#}");
+    assert!(text.contains("tag:weather") && text.contains("page 2"));
+    assert!(text.contains("no complete directory") && !text.contains("opaque"));
+    d.invalidate();
+    assert!(d.refresh().await.is_err());
+    assert_eq!(dir.count(), 2);
+
+    let fresh = directory(|req, _| {
+        assert!(!req.contains("after_cursor="));
+        (200, json!({"events":[{"markets":[market(2,"fresh")]}]}))
+    })
+    .await;
+    let mut d = d.with_base_url(&fresh.base);
+    assert_eq!(d.refresh().await.unwrap()[0].slug, "fresh");
+    assert_eq!(fresh.count(), 1);
+}
+
+#[tokio::test]
+async fn first_page_bad_request_and_later_access_errors_stay_permanent() {
+    for code in [400, 401, 403, 404] {
+        let dir = directory(move |req, _| {
+            if code == 400 || req.contains("after_cursor=") {
+                (code, Value::Null)
+            } else {
+                (200, json!({"markets":[],"next_cursor":"second"}))
+            }
+        })
+        .await;
+        let mut d = dir.client(vec![rule("all", "")], vec![]);
+        for _ in 0..2 {
+            d.invalidate();
+            let err = d.refresh().await.unwrap_err();
+            assert_eq!(err.downcast_ref::<HttpStatus>().unwrap().0, code);
+            advance_seconds(60).await;
+        }
+        assert_eq!(dir.count(), if code == 400 { 1 } else { 2 });
+    }
+}
+
+#[tokio::test]
+async fn temporary_errors_retry_the_same_cursor_in_transport() {
+    let dir = directory(|req, i| {
+        assert_eq!(req.contains("after_cursor=second"), i > 1);
+        match i {
+            1 => (
+                200,
+                json!({"markets":[market(1, "a")],"next_cursor":"second"}),
+            ),
+            2 => (429, Value::Null),
+            3 => (503, Value::Null),
+            _ => (200, json!({"markets":[market(2, "b")]})),
+        }
+    })
+    .await;
+    let mut d = dir.client(vec![rule("all", "")], vec![]);
+    assert_eq!(d.refresh().await.unwrap().len(), 2);
+    assert_eq!(dir.count(), 4);
+    assert!(d.warnings().is_empty());
 }

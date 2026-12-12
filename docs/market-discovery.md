@@ -105,6 +105,14 @@ directories use cursor pagination. Only a completed page sequence replaces
 the previous result. A failed page leaves the last complete scope available
 and produces a warning. Requests shared by rules are fetched once per refresh.
 
+If a request carrying `after_cursor` returns HTTP 400, the collector drops
+the partial result and waits one `discovery.refresh_seconds` interval for
+that scope. Refresh hints cannot shorten this wait. The next eligible
+refresh starts at page one. Other scopes continue to update, and scheduling
+still uses the last complete result for the affected scope. If no scope has
+a complete result at startup, both collection and preview report an error.
+HTTP 400 on the first page remains a permanent error.
+
 Directory identifiers are cached for six hours. By default, open directory
 queries refresh every minute and known exact targets every five minutes.
 Scheduling is evaluated against the current time even if the response is

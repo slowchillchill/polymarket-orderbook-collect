@@ -11,7 +11,8 @@ use futures_util::{StreamExt, stream};
 use normalize::{market, text};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 const DIRECTORY_TTL: Duration = Duration::from_secs(6 * 3600);
 
@@ -31,6 +32,15 @@ enum Request {
     },
 }
 
+#[derive(Debug)]
+struct CursorRejected(usize);
+
+impl std::fmt::Display for CursorRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cursor rejected on page {}", self.0)
+    }
+}
+
 struct Cache<T> {
     fetched: Instant,
     value: T,
@@ -46,6 +56,7 @@ pub struct Discovery {
     directory: HashMap<String, Cache<Value>>,
     catalog: HashMap<Request, Cache<Vec<Market>>>,
     permanent: HashMap<Request, u16>,
+    cursor_failures: HashMap<Request, Instant>,
     warnings: Vec<String>,
     force: bool,
 }
@@ -67,6 +78,7 @@ impl Discovery {
             directory: HashMap::new(),
             catalog: HashMap::new(),
             permanent: HashMap::new(),
+            cursor_failures: HashMap::new(),
             warnings: vec![],
             force: false,
         }
@@ -77,6 +89,7 @@ impl Discovery {
         self.directory.clear();
         self.catalog.clear();
         self.permanent.clear();
+        self.cursor_failures.clear();
         self
     }
     pub fn set_refresh_seconds(&mut self, seconds: u64) {
@@ -290,6 +303,10 @@ impl Discovery {
         }
         let force = std::mem::take(&mut self.force);
         self.permanent.retain(|req, _| groups.contains_key(req));
+        // A rejected cursor delays even forced refreshes. Expire the delay
+        // independently of the last successful catalog fetch.
+        self.cursor_failures
+            .retain(|req, at| at.elapsed() < self.poll && groups.contains_key(req));
         for (key, status) in &self.permanent {
             if groups.len() == 1 {
                 return Err(HttpStatus(*status).into());
@@ -305,6 +322,7 @@ impl Discovery {
         let pending = groups
             .keys()
             .filter(|req| !self.permanent.contains_key(*req))
+            .filter(|req| !self.cursor_failures.contains_key(*req))
             .filter(|req| {
                 force
                     || !self.catalog.get(*req).is_some_and(|entry| {
@@ -346,16 +364,31 @@ impl Discovery {
                     );
                 }
                 Err(e) => {
-                    if let Some(HttpStatus(code @ (400 | 401 | 403 | 404))) =
-                        e.downcast_ref::<HttpStatus>()
-                    {
-                        self.permanent.insert(req.clone(), *code);
-                    }
                     let labels = groups[&req]
                         .iter()
                         .map(|s| s.name.as_str())
                         .collect::<Vec<_>>()
                         .join(",");
+                    if e.is::<CursorRejected>() {
+                        let state = if self.catalog.contains_key(&req) {
+                            "keeping previous directory"
+                        } else {
+                            "no complete directory"
+                        };
+                        self.cursor_failures.insert(req, Instant::now());
+                        let error = e.context(format!(
+                            "{labels}: {state}, next refresh allowed in {}s",
+                            self.poll.as_secs()
+                        ));
+                        self.warnings.push(format!("{error:#}"));
+                        last_error = Some(error);
+                        continue;
+                    }
+                    if let Some(HttpStatus(code @ (400 | 401 | 403 | 404))) =
+                        e.downcast_ref::<HttpStatus>()
+                    {
+                        self.permanent.insert(req, *code);
+                    }
                     self.warnings.push(format!("{labels}: {e:#}"));
                     last_error = Some(e);
                 }
@@ -448,7 +481,18 @@ impl Request {
                 let fixed = params.len();
                 let mut seen = HashSet::new();
                 loop {
-                    let page = transport.get(&endpoint, &params).await?;
+                    let page = match transport.get(&endpoint, &params).await {
+                        Err(e)
+                            if params.len() > fixed
+                                && matches!(
+                                    e.downcast_ref::<HttpStatus>(),
+                                    Some(HttpStatus(400))
+                                ) =>
+                        {
+                            return Err(e.context(CursorRejected(seen.len() + 1)));
+                        }
+                        result => result?,
+                    };
                     let entries = page[*kind]
                         .as_array()
                         .with_context(|| format!("invalid {kind} directory response"))?;
