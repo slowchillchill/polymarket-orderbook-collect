@@ -1,0 +1,578 @@
+//! Offline tools intentionally do not run as part of ingestion.
+use super::*;
+use arrow_array::{BooleanArray, ListArray, StructArray};
+use arrow_select::filter::filter_record_batch;
+use rusqlite::params;
+use std::{
+    collections::{HashMap, HashSet},
+    io::BufWriter,
+};
+
+pub fn local_market(root: &Path, slug: &str) -> Result<Value> {
+    if !root.join(index::FILENAME).is_file() {
+        return Ok(Value::Null);
+    }
+    let db = index::read_db(root)?;
+    let row: Option<(String, String)> = db
+        .query_row(
+            "SELECT id,body FROM markets WHERE slug=? ORDER BY observed_ms DESC LIMIT 1",
+            [slug],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((id, body)) = row else {
+        return Ok(Value::Null);
+    };
+    let market: Value = serde_json::from_str(&body)?;
+    Ok(db.query_row("SELECT COUNT(*),MIN(start_ms),MAX(end_ms) FROM files JOIN market_files USING(path) WHERE id=? AND kind='orderbook'",[id], |r| {
+        Ok(json!({"market":market,"files":r.get::<_,i64>(0)?,"min_file_ms":r.get::<_,Option<i64>>(1)?,"max_file_ms":r.get::<_,Option<i64>>(2)?}))
+    })?)
+}
+
+fn walk(root: &Path, path: &Path, paths: &mut Vec<String>) -> Result<()> {
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            walk(root, &entry.path(), paths)?;
+        }
+        if kind.is_file() && entry.path().extension().is_some_and(|s| s == "parquet") {
+            paths.push(
+                entry
+                    .path()
+                    .strip_prefix(root)?
+                    .to_str()
+                    .context("not a UTF8 path")?
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+pub fn rebuild(root: &Path) -> Result<Value> {
+    ensure!(root.is_dir(), "missing dataset");
+    let _lock = index::lock(root)?;
+    let mut paths = vec![];
+    for folder in ["orderbook", "quality", "metadata"] {
+        walk(root, &root.join(folder), &mut paths)?;
+    }
+    ensure!(!paths.is_empty(), "no finalized data to rebuild");
+    paths.sort();
+    let staging = root
+        .join("state")
+        .join(format!("rebuild-{}.sqlite", stamp()));
+    let mut db = index::database(&staging)?;
+    let tx = db.transaction()?;
+    for path in &paths {
+        index::insert_from_file(&tx, root, path).with_context(|| format!("cannot index {path}"))?;
+    }
+    tx.commit()?;
+    drop(db);
+    let dest = root.join(index::FILENAME);
+    if dest.try_exists()? {
+        fs::hard_link(
+            &dest,
+            root.join("state")
+                .join(format!("backup-{}.sqlite", stamp())),
+        )?;
+    }
+    fs::rename(staging, dest)?;
+    File::open(root.join("state"))?.sync_all()?;
+    Ok(json!({"indexed_files":paths.len()}))
+}
+
+#[derive(Default)]
+struct Audit {
+    last: HashMap<(u32, u64), (u64, u32)>,
+    seen: HashMap<(u32, u64, String), i64>,
+    gaps: HashMap<u32, Vec<Boundary>>,
+    pending: HashSet<(u32, u64, String)>,
+    by_asset: HashMap<String, HashSet<String>>,
+    before_snapshot: u64,
+    unmapped: u64,
+    snapshots: u64,
+    deltas: u64,
+    books: HashMap<String, Replay>,
+    applied: u64,
+}
+struct Boundary {
+    at: i64,
+    affected: HashSet<String>,
+}
+fn crosses(
+    gaps: &HashMap<u32, Vec<Boundary>>,
+    connection: u32,
+    asset: &str,
+    snapshot: i64,
+    received: i64,
+) -> bool {
+    gaps.get(&connection).is_some_and(|items| {
+        items.iter().any(|g| {
+            g.at > snapshot
+                && g.at <= received
+                && (g.affected.is_empty() || g.affected.contains(asset))
+        })
+    })
+}
+impl Audit {
+    fn observe(&mut self, b: &RecordBatch) -> Result<()> {
+        let changes = column::<ListArray>(b, "price_changes")?;
+        let assets = column::<StringArray>(b, "asset_id")?;
+        let ts = column::<Int64Array>(b, "received_timestamp_ns")?;
+        for i in 0..b.num_rows() {
+            let c = column::<UInt32Array>(b, "connection_id")?.value(i);
+            let epoch = column::<UInt64Array>(b, "connection_epoch")?.value(i);
+            let order = (
+                column::<UInt64Array>(b, "receive_sequence")?.value(i),
+                column::<UInt32Array>(b, "message_index")?.value(i),
+            );
+            if let Some(last) = self.last.insert((c, epoch), order) {
+                ensure!(
+                    order > last,
+                    "nonmonotonic message in connection {c} epoch {epoch}: {last:?} then {order:?}"
+                );
+            }
+            let market = string(b, "market_id", i)?;
+            let mut check =
+                |id: &str, snapshot: bool, delta: bool| -> Result<()> {
+                    if let Some(ids) = self.by_asset.get(id) {
+                        ensure!(ids.contains(market), "wrong market {market} for asset {id}");
+                    } else {
+                        self.unmapped += 1;
+                    }
+                    let key = (c, epoch, id.to_owned());
+                    if snapshot {
+                        self.snapshots += 1;
+                        self.seen.insert(key, ts.value(i));
+                    } else if delta {
+                        self.deltas += 1;
+                        if self.seen.get(&key).is_none_or(|&snapshot| {
+                            crosses(&self.gaps, c, id, snapshot, ts.value(i))
+                        }) {
+                            self.before_snapshot += 1;
+                            self.pending.insert(key);
+                        }
+                    }
+                    Ok(())
+                };
+            if !changes.is_null(i) {
+                let group = changes.value(i);
+                let values = group
+                    .as_any()
+                    .downcast_ref::<StructArray>()
+                    .context("missing changes")?;
+                let ids = values
+                    .column_by_name("asset_id")
+                    .and_then(|a| a.as_any().downcast_ref::<StringArray>())
+                    .context("missing asset IDs")?;
+                for id in ids.iter().flatten() {
+                    check(id, false, true)?;
+                }
+            } else if !assets.is_null(i) {
+                check(
+                    assets.value(i),
+                    string(b, "event_type", i)? == "book",
+                    false,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+pub fn verify(root: &Path, deep: bool) -> Result<Value> {
+    verify_scope(root, deep, None, i64::MIN, i64::MAX)
+}
+
+fn ranged(b: &RecordBatch, id: Option<&str>, from: i64, to: i64) -> Result<RecordBatch> {
+    let markets = column::<StringArray>(b, "market_id")?;
+    let recv = column::<Int64Array>(b, "received_timestamp_ns")?;
+    let mask = BooleanArray::from_iter((0..b.num_rows()).map(|i| {
+        Some(
+            id.is_none_or(|m| markets.value(i) == m)
+                && (from..to).contains(&recv.value(i).div_euclid(1_000_000)),
+        )
+    }));
+    Ok(filter_record_batch(b, &mask)?)
+}
+/// Event ranges are half open. Read all versions of matching asset mappings,
+/// including versions observed before the first requested event.
+pub fn verify_scope(
+    root: &Path,
+    deep: bool,
+    slug: Option<&str>,
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<Value> {
+    ensure!(from_ms < to_ms, "empty time range");
+    let db = index::read_db(root)?;
+    let mut scanned = 0usize;
+    let mut rows = 0usize;
+    let mut audit = Audit::default();
+    let mut gaps = 0usize;
+    let mut latest: HashMap<String, bool> = HashMap::new();
+    let mut ids = HashSet::new();
+    let mid: Option<String> = match slug {
+        Some(slug) => Some(
+            db.query_row(
+                "SELECT id FROM markets WHERE slug=? ORDER BY observed_ms DESC LIMIT 1",
+                [slug],
+                |r| r.get(0),
+            )
+            .context("market unavailable in local index")?,
+        ),
+        None => None,
+    };
+    let scoped = mid.is_some() || from_ms != i64::MIN || to_ms != i64::MAX;
+    let mut query = db.prepare(
+        "SELECT path,kind,rows,bytes FROM files
+        WHERE (kind<>'orderbook' OR (end_ms>=?1 AND start_ms<?2))
+          AND (?3 IS NULL OR kind='gaps' OR path IN (SELECT path FROM market_files WHERE id=?3))
+        ORDER BY CASE WHEN kind='assets' THEN 0 WHEN kind='gaps' THEN 1 ELSE 2 END,substr(path,-27),path",
+    )?;
+    let mut cursor = query.query(params![from_ms, to_ms, mid])?;
+    while let Some(row) = cursor.next()? {
+        let rel: String = row.get(0)?;
+        let kind: String = row.get(1)?;
+        let path = index::safe(root, &rel)?;
+        let facts = Facts::from_file(&path).with_context(|| format!("verify {rel}"))?;
+        ensure!(
+            facts.rows as i64 == row.get::<_, i64>(2)?
+                && facts.kind == kind
+                && fs::metadata(&path)?.len() as i64 == row.get::<_, i64>(3)?,
+            "file differs from index: {rel}"
+        );
+        scanned += 1;
+        let contextual = matches!(kind.as_str(), "coverage" | "gaps");
+        if !(deep || contextual || scoped && matches!(kind.as_str(), "orderbook" | "assets")) {
+            if kind == "orderbook" {
+                rows += facts.rows;
+            }
+            continue;
+        }
+        let mut decoded = 0;
+        for b in reader(&path)? {
+            let b = b?;
+            decoded += b.num_rows();
+            match kind.as_str() {
+                "orderbook" => {
+                    let view = if scoped {
+                        ranged(&b, mid.as_deref(), from_ms, to_ms)?
+                    } else {
+                        b
+                    };
+                    rows += view.num_rows();
+                    if deep {
+                        audit.observe(&view).with_context(|| format!("in {rel}"))?;
+                        if mid.is_some() {
+                            audit.replay(&view)?;
+                        }
+                    }
+                }
+                "assets" => {
+                    for i in 0..b.num_rows() {
+                        let market = string(&b, "market_id", i)?;
+                        if mid.as_deref().is_some_and(|v| v != market) {
+                            continue;
+                        }
+                        let asset = string(&b, "asset_id", i)?;
+                        ids.insert(asset.to_owned());
+                        audit
+                            .by_asset
+                            .entry(asset.to_owned())
+                            .or_default()
+                            .insert(market.to_owned());
+                    }
+                }
+                "coverage" | "gaps" => {
+                    for i in 0..b.num_rows() {
+                        let market = string(&b, "market_id", i)?;
+                        if !market.is_empty() && mid.as_deref().is_some_and(|v| v != market) {
+                            continue;
+                        }
+                        let v: Value = serde_json::from_str(string(&b, "payload", i)?)?;
+                        if kind == "gaps" {
+                            if mid.is_none() || relevant_gap(&v, &ids) {
+                                gaps += 1;
+                                if deep
+                                    && let (Some(connection), Some(at)) =
+                                        (v["connection_id"].as_u64(), v["at_ns"].as_i64())
+                                {
+                                    let affected = v["asset_ids"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(Value::as_str)
+                                        .map(str::to_owned)
+                                        .collect();
+                                    audit
+                                        .gaps
+                                        .entry(connection as u32)
+                                        .or_default()
+                                        .push(Boundary { at, affected });
+                                }
+                            }
+                            continue;
+                        }
+                        let ready = [
+                            "first_snapshot_at",
+                            "first_snapshot_ns",
+                            "first_snapshot_at_ns",
+                        ]
+                        .iter()
+                        .any(|k| !v[*k].is_null())
+                            || v["snapshot_count"].as_u64().unwrap_or(0) > 0
+                            || v["snapshots"].as_u64().unwrap_or(0) > 0;
+                        latest.insert(string(&b, "asset_id", i)?.to_owned(), ready);
+                    }
+                }
+                _ => {}
+            }
+        }
+        ensure!(decoded == facts.rows, "decoded row mismatch: {rel}");
+    }
+    let pending = db.query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, i64>(0))?;
+    let mut result = json!({"files":scanned,"rows":rows,"deep":deep,"known_gaps":gaps,"pending_files":pending,
+        "coverage_assets":latest.len(),"missing_initial_snapshots":latest.values().filter(|&&x|!x).count()});
+    if scoped {
+        result["scope"] = json!({"slug":slug,"from_ms":from_ms,"to_ms":to_ms,"coverage_and_gaps":"market history"});
+    }
+    if deep {
+        result["deep_audit"] = json!({"snapshots":audit.snapshots,"delta_entries":audit.deltas,"before_snapshot":audit.before_snapshot,
+            "unmapped_entries":audit.unmapped,"asset_epochs_before_snapshot":audit.pending.len()});
+        if mid.is_some() {
+            result["deep_audit"]["replay"] = json!({"updates_applied":audit.applied,"asset_books":audit.books.len(),
+                "last_depth":audit.books.iter().map(|(id,book)|(id,book.levels.len())).collect::<std::collections::BTreeMap<_,_>>()});
+        }
+    }
+    Ok(result)
+}
+fn relevant_gap(v: &Value, assets: &HashSet<String>) -> bool {
+    v["asset_ids"].as_array().is_none_or(|ids| {
+        ids.is_empty()
+            || ids
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|id| assets.contains(id))
+    })
+}
+// Execute the filter against the file index first. Arrow filtering preserves list nesting.
+pub fn export(
+    root: &Path,
+    slug: &str,
+    from_ms: i64,
+    to_ms: i64,
+    out: &Path,
+    jsonl: bool,
+) -> Result<Value> {
+    ensure!(from_ms < to_ms, "empty time range");
+    let db = index::read_db(root)?;
+    let (id, body): (String, String) = db
+        .query_row(
+            "SELECT id,body FROM markets WHERE slug=? ORDER BY observed_ms DESC LIMIT 1",
+            [slug],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .context("market unavailable in local index")?;
+    let market: Market = serde_json::from_str(&body)?;
+    let mut assets: HashSet<String> = market.outcomes.iter().map(|a| a.asset_id.clone()).collect();
+    let data_name = if jsonl {
+        "orderbook.jsonl"
+    } else {
+        "orderbook.parquet"
+    };
+    fs::create_dir_all(out)?;
+    for name in [data_name, "market.json", "metadata.jsonl", "quality.jsonl"] {
+        ensure!(
+            !out.join(name).try_exists()?,
+            "output already exists: {name}"
+        );
+    }
+    let mut q=db.prepare("SELECT path FROM files JOIN market_files USING(path) WHERE id=?1 AND kind='orderbook' AND end_ms>=?2 AND start_ms<?3 ORDER BY substr(path,-27),path")?;
+    let paths = q
+        .query_map(params![id, from_ms, to_ms], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut count = 0usize;
+    let mut parquet: Option<ArrowWriter<File>> = None;
+    let mut lines: Option<BufWriter<File>> = None;
+    for rel in paths {
+        for b in reader(&index::safe(root, &rel)?)? {
+            let b = b?;
+            let b = ranged(&b, Some(&id), from_ms, to_ms)?;
+            if b.num_rows() == 0 {
+                continue;
+            }
+            count += b.num_rows();
+            if jsonl {
+                let file = match &mut lines {
+                    Some(f) => f,
+                    None => lines.insert(BufWriter::new(File::create_new(out.join(data_name))?)),
+                };
+                for n in 0..b.num_rows() {
+                    serde_json::to_writer(&mut *file, &arrow::event_json(&b, n)?)?;
+                    writeln!(file)?;
+                }
+            } else {
+                let writer = match &mut parquet {
+                    Some(w) => w,
+                    None => parquet.insert(ArrowWriter::try_new(
+                        File::create_new(out.join(data_name))?,
+                        b.schema(),
+                        Some(props(1)?),
+                    )?),
+                };
+                writer.write(&b)?;
+            }
+        }
+    }
+    if let Some(w) = parquet {
+        w.close()?;
+    }
+    if let Some(mut f) = lines {
+        f.flush()?;
+    }
+    let mut versions = BufWriter::new(File::create_new(out.join("metadata.jsonl"))?);
+    let mut quality = BufWriter::new(File::create_new(out.join("quality.jsonl"))?);
+    let mut q=db.prepare("SELECT kind,path FROM files WHERE (kind IN ('markets','coverage') AND path IN (SELECT path FROM market_files WHERE id=?)) OR kind='gaps' ORDER BY kind DESC,start_ms,path")?;
+    let mut cursor = q.query([id.as_str()])?;
+    while let Some(row) = cursor.next()? {
+        let kind: String = row.get(0)?;
+        let path: String = row.get(1)?;
+        for b in reader(&index::safe(root, &path)?)? {
+            let b = b?;
+            for i in 0..b.num_rows() {
+                let mid = string(&b, "market_id", i)?;
+                if mid != id && (kind != "gaps" || !mid.is_empty()) {
+                    continue;
+                }
+                let v: Value = serde_json::from_str(string(&b, "payload", i)?)?;
+                let observed = column::<Int64Array>(&b, "observed_at_ms")?.value(i);
+                let file = if kind == "markets" {
+                    if let Some(items) = v["outcomes"].as_array() {
+                        assets.extend(
+                            items
+                                .iter()
+                                .filter_map(|a| a["asset_id"].as_str().map(str::to_owned)),
+                        );
+                    }
+                    &mut versions
+                } else {
+                    if let Some(ids) = v["asset_ids"].as_array()
+                        && !ids.is_empty()
+                        && !ids
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|id| assets.contains(id))
+                    {
+                        continue;
+                    }
+                    &mut quality
+                };
+                writeln!(
+                    file,
+                    "{}",
+                    json!({"observed_at_ms":observed,"kind":kind,"payload":v})
+                )?;
+            }
+        }
+    }
+    versions.flush()?;
+    quality.flush()?;
+    let mut info = File::create_new(out.join("market.json"))?;
+    info.write_all(body.as_bytes())?;
+    info.sync_all()?;
+    Ok(json!({"market_id":id,"rows":count,"output":out,"format":if jsonl{"jsonl"}else{"parquet"}}))
+}
+
+/// Scoped, offline-only replay. Never apply updates from one connection era to another.
+struct Replay {
+    snapshot_ns: i64,
+    origin: (u32, u64),
+    levels: HashMap<(bool, String), String>,
+}
+impl Replay {
+    fn update(&mut self, buy: bool, price: &str, size: &str) {
+        let key = if price.contains('.') {
+            price.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            price
+        };
+        if size.bytes().all(|b| matches!(b, b'0' | b'.')) {
+            self.levels.remove(&(buy, key.to_owned()));
+        } else {
+            self.levels.insert((buy, key.to_owned()), size.to_owned());
+        }
+    }
+}
+impl Audit {
+    fn replay(&mut self, batch: &RecordBatch) -> Result<()> {
+        let c = column::<UInt32Array>(batch, "connection_id")?;
+        let epoch = column::<UInt64Array>(batch, "connection_epoch")?;
+        let ts = column::<Int64Array>(batch, "received_timestamp_ns")?;
+        let bids = column::<ListArray>(batch, "bids")?;
+        let asks = column::<ListArray>(batch, "asks")?;
+        let changes = column::<ListArray>(batch, "price_changes")?;
+        for i in 0..batch.num_rows() {
+            let origin = (c.value(i), epoch.value(i));
+            if !bids.is_null(i) {
+                let mut book = Replay {
+                    snapshot_ns: ts.value(i),
+                    origin,
+                    levels: HashMap::new(),
+                };
+                for (buy, levels) in [(true, bids), (false, asks)] {
+                    let side = levels.value(i);
+                    let rows = side
+                        .as_any()
+                        .downcast_ref::<StructArray>()
+                        .context("invalid book")?;
+                    let price = text_field(rows, "price")?;
+                    let size = text_field(rows, "size")?;
+                    for n in 0..rows.len() {
+                        book.update(buy, price.value(n), size.value(n));
+                    }
+                }
+                self.books
+                    .insert(string(batch, "asset_id", i)?.to_owned(), book);
+            } else if !changes.is_null(i) {
+                let group = changes.value(i);
+                let rows = group
+                    .as_any()
+                    .downcast_ref::<StructArray>()
+                    .context("invalid update")?;
+                let asset = text_field(rows, "asset_id")?;
+                let side = text_field(rows, "side")?;
+                let price = text_field(rows, "price")?;
+                let size = text_field(rows, "size")?;
+                for n in 0..rows.len() {
+                    if let Some(book) = self.books.get_mut(asset.value(n))
+                        && book.origin == origin
+                        && !crosses(
+                            &self.gaps,
+                            origin.0,
+                            asset.value(n),
+                            book.snapshot_ns,
+                            ts.value(i),
+                        )
+                    {
+                        let buy = match side.value(n) {
+                            "BUY" => true,
+                            "SELL" => false,
+                            _ => continue,
+                        };
+                        book.update(buy, price.value(n), size.value(n));
+                        self.applied += 1;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+fn text_field<'a>(rows: &'a StructArray, field: &str) -> Result<&'a StringArray> {
+    rows.column_by_name(field)
+        .and_then(|a| a.as_any().downcast_ref())
+        .with_context(|| format!("missing field {field}"))
+}

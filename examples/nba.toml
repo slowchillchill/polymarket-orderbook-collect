@@ -1,0 +1,5 @@
+[[collectors]]
+name = "NBA full game"
+selector = "type"
+value = "nba-moneyline"
+start_before_seconds = 3600

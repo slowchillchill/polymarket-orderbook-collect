@@ -1,0 +1,43 @@
+[package]
+name = "polymarket-orderbook-collect"
+version = "0.1.0"
+edition = "2024"
+description = "Collect and archive public Polymarket order book data"
+default-run = "pm-collect"
+publish = false
+
+[[bin]]
+name = "pm-collect"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+arrow-array = "59"
+arrow-schema = "59"
+arrow-select = "59"
+bytes = "1"
+chrono = "0.4"
+clap = {version="4",default-features=false,features=["std","help","usage","error-context","derive"]}
+fastrand = "2"
+futures-util = "0.3"
+libc = "0.2"
+parquet = { version = "59", default-features = false, features = ["arrow","zstd"] }
+polymarket_client_sdk_v2 = {version = "=0.7.0", features = ["clob","ws","gamma"]}
+reqwest = {version = "0.13.4", default-features = false, features = ["json","rustls","socks"]}
+rusqlite = {version = "0.38", features = ["bundled"]}
+serde = {version="1",features=["derive"]}
+serde_json = {version="1",features=["raw_value","arbitrary_precision"]}
+tokio = {version="1", features=["io-util","macros","net","rt","rt-multi-thread","signal","sync","time","test-util"]}
+tokio-tungstenite = {version="0.29",features=["rustls-tls-native-roots"]}
+toml = "1"
+url = "2"
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 2

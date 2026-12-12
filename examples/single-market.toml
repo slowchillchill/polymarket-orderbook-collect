@@ -1,0 +1,4 @@
+# Replace with a currently open market to start recording.
+[[collectors]]
+selector = "market"
+value = "will-the-fed-decrease-interest-rates-by-50-bps-after-the-january-2027-meeting-20260729233815503"

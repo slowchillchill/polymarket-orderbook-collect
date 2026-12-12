@@ -1,0 +1,7 @@
+/target/
+/data/
+*.sqlite*
+*.parquet
+.env*
+local.toml
+*.log

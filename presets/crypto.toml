@@ -1,0 +1,25 @@
+# An alias is enabled only when the returned event proves membership of this series.
+# The slug suffix is the UTC window start, in seconds.
+[[series]]
+alias = "btc-updown-5m"
+id = "10684"
+series_slug = "btc-up-or-down-5m"
+seconds = 300
+
+[[series]]
+alias = "eth-updown-5m"
+id = "10683"
+series_slug = "eth-up-or-down-5m"
+seconds = 300
+
+[[series]]
+alias = "btc-updown-15m"
+id = "10192"
+series_slug = "btc-up-or-down-15m"
+seconds = 900
+
+[[series]]
+alias = "eth-updown-15m"
+id = "10191"
+series_slug = "eth-up-or-down-15m"
+seconds = 900

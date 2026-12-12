@@ -1,0 +1,11 @@
+[[collectors]]
+name = "Bitcoin 5m"
+selector = "series"
+value = "btc-updown-5m"
+schedule = "current-next"
+
+[[collectors]]
+name = "Ethereum 5m"
+selector = "series"
+value = "eth-updown-5m"
+schedule = "current-next"

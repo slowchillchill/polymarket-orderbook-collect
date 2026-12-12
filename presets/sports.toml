@@ -1,0 +1,20 @@
+# League metadata is loaded from Gamma. No season-specific series IDs.
+[[selectors]]
+name = "nba-moneyline"
+sport = "nba"
+market_types = ["moneyline"]
+
+[[selectors]]
+name = "nba-spreads"
+sport = "nba"
+market_types = ["spreads"]
+
+[[selectors]]
+name = "nba-totals"
+sport = "nba"
+market_types = ["totals"]
+
+[[selectors]]
+name = "nba-player-points"
+sport = "nba"
+market_types = ["points"]

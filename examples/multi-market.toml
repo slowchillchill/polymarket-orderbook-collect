@@ -1,0 +1,23 @@
+[runtime]
+max_assets = 100
+max_connections = 8
+max_assets_per_connection = 50
+status_interval_seconds = 10
+
+[storage]
+compression = "zstd"
+compression_level = 1
+save_raw = false
+
+[[collectors]]
+selector = "series"
+value = "btc-updown-5m"
+
+[[collectors]]
+selector = "type"
+value = "nba-moneyline"
+
+[[selectors]]
+name = "nba-main"
+sport = "nba"
+market_types = ["moneyline", "spreads", "totals"]
