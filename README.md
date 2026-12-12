@@ -47,12 +47,11 @@ pm-collect export market MARKET_SLUG --data ./data --output ./sample
 
 Use `--jsonl` for JSON Lines. UTC filters use an inclusive `--from` and exclusive `--to`. Market events are grouped by receipt hour. Recordings include snapshots, grouped changes, coverage and known gaps. A fresh snapshot restores a baseline, but does not retroactively fill a gap.
 
-The CLI uses explicit transport settings. Configure a required SOCKS5h proxy **before** connecting if direct access is inappropriate. The public default without a network configuration is direct. See [network settings](docs/network-and-proxy.md).
-
 ## Guides
 
 - [中文说明](README.zh-CN.md)
 - [Selection rules](docs/market-discovery.md) and [configuration](docs/configuration.md)
+- [Network settings](docs/network-and-proxy.md) (direct by default, optional SOCKS5h proxy)
 - [Architecture](docs/architecture.md) and [migration decisions](docs/migration-decisions.md)
 - [Parquet schema](docs/data-format.md), [storage](docs/storage.md), [recovery](docs/recovery.md)
 - [Performance](docs/performance.md) and [validation](docs/acceptance.md)

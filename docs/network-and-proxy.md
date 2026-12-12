@@ -1,29 +1,30 @@
 # Network settings
 
-Set the network policy before the first online command. The local file is
-`$XDG_CONFIG_HOME/polymarket-orderbook-collect/local.toml`, with
-`~/.config` as the default config root. These settings are shared by the
-directory client, market subscriptions, retries and redials.
+The CLI connects directly by default and ignores HTTP proxy environment
+variables. Discovery, WebSocket subscriptions, retries and reconnects all
+use the same network settings.
+
+## Optional SOCKS5h proxy
+
+Add the following section to your job file or to
+`$XDG_CONFIG_HOME/polymarket-orderbook-collect/local.toml` for all jobs.
+The default configuration directory is `~/.config`.
 
 ```toml
 [network]
 proxy = "socks5h://127.0.0.1:1080"
-require_proxy = true
-allow_direct_fallback = false
 ```
 
-Replace the example port with your own SOCKS5 listener. Only numeric
-proxy addresses and unauthenticated SOCKS5h are supported. Target host names
-are passed to the proxy. HTTPS and WSS still validate the target certificate.
-If the local configuration requires a proxy, a per-job configuration cannot
-override its network section. Direct fallback is never allowed.
+Replace the example address and port with those of your proxy. The collector
+supports unauthenticated SOCKS5h with a numeric IP address. The proxy resolves
+target hostnames. HTTPS and WSS still validate the target certificate.
 
-Without a configured proxy the public CLI uses direct connections. It ignores
-ambient HTTP proxy variables. The Rust library caller supplies its own
-NetworkConfig. Deleting the local config, starting under another user or
-changing the configuration root can change the effective policy. Use OS-level
-egress controls as well when running on a restricted host. CLI settings do
-not configure Cargo or any other process.
+If the proxy fails, the collector never falls back to a direct connection.
+Leave `allow_direct_fallback` unset or set it to `false`. To require a proxy
+and prevent job files from overriding `[network]`, set `require_proxy = true`
+in `local.toml`. Rust library callers supply their own `NetworkConfig`.
+
+## Timeouts and retries
 
 The HTTP pool permits four concurrent requests by default. Total timeouts
 are 15 seconds per request and connection timeouts are 5 seconds. Transient

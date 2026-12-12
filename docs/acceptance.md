@@ -37,14 +37,7 @@ in 600 seconds plus 31 ms of final drain. A separate deep read returned
 unmapped entries. The test measures decoding, queueing and storage. It does
 not establish exchange-wide throughput.
 
-## Live selection and route
-
-The live process ran with a required Hong Kong SOCKS5h proxy. A separate
-host-side process guard restricted TCP connections to the local proxy listener.
-Target DNS was delegated to the proxy. The guard recorded no denied connections
-during the main run. The same route was used for the restart check. Exit
-location was checked before the run and again after the restart. These local
-controls and addresses are outside the source distribution.
+## Live market selection
 
 The selection combined BTC and ETH five-minute series, the January 2027 Fed
 decision event, one exact child of that event and the NBA moneyline preset.
@@ -70,7 +63,7 @@ was disabled.
 | All Parquet files / bytes / pending publications | 88 / 106,723,416 / 0 |
 | Receipt to queue p50 / p95 / p99 upper bounds | 7 / 31 / 127 µs |
 | Peak reserved queue bytes | 11,679,724 |
-| User + system CPU seconds including process guard | 18.80 + 3.43 |
+| User + system CPU seconds for the full run, including the test harness | 18.80 + 3.43 |
 | Peak RSS measured by the process timer | 76,624 KiB |
 
 ## Interpreting the gaps
@@ -87,10 +80,10 @@ marks detection time. Missing updates may start earlier.
 exit and matching row counts establish that the writer drained its accepted
 events. Neither proves continuous source delivery.
 
-An independent 20-second BTC restart used an existing smoke-test directory
-and the same proxy. After one HTTP retry all four assets obtained a baseline,
-13,925 new rows were recorded and no new gap was observed. The main archive
-was left intact. This check cannot fill earlier gaps.
+An independent 20-second BTC restart used an existing smoke-test directory.
+After one HTTP retry, all four assets obtained a baseline. The collector
+recorded 13,925 new rows with no new gaps. The main archive was left intact.
+This check cannot fill earlier gaps.
 
 ## Read-back procedure
 

@@ -3,8 +3,9 @@
 Start with `examples/crypto.toml` or `examples/multi-market.toml`.
 The loader reads local settings and then overlays the file passed via
 `--config`. Tables merge by key. Arrays in the job replace local arrays.
-Explicit CLI flags override matching job fields. The exception is a locked
-local network policy. See [network settings](network-and-proxy.md).
+Explicit CLI flags override matching job fields. If `local.toml` sets
+`require_proxy = true`, the job file cannot override the local
+[network settings](network-and-proxy.md).
 
 ```toml
 [storage]

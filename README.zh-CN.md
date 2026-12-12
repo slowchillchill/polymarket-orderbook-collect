@@ -12,8 +12,6 @@ export PATH="$PWD/target/release:$PATH"
 pm-collect --help
 ```
 
-如需代理，请在首次联网前设置[网络配置](docs/network-and-proxy.md)。未配置时公共程序默认直连。需要强制代理时使用 `require_proxy = true`。
-
 ### 先预览，再录制
 
 ```bash
@@ -53,7 +51,12 @@ pm-collect index rebuild ./data
 
 行情从订阅时开始记录。程序无法下载已经错过的完整历史盘口。断线后，每个资产都要等新快照才能重新获得可靠基线。覆盖统计记录已知异常，无法证明平台从未漏发消息。
 
-参见[配置](docs/configuration.md)、[数据格式](docs/data-format.md)、[恢复](docs/recovery.md)、[性能](docs/performance.md)和[验证记录](docs/acceptance.md)。
+## 使用指南
+
+- [配置说明](docs/configuration.md)和[市场筛选规则](docs/market-discovery.md)
+- [网络设置](docs/network-and-proxy.md)（默认直连，可选 SOCKS5h 代理）
+- [数据格式](docs/data-format.md)和[故障恢复](docs/recovery.md)
+- [性能](docs/performance.md)和[验证记录](docs/acceptance.md)
 
 ## 开源许可证
 
