@@ -21,5 +21,6 @@ cargo build --release --offline --locked
 
 Tests use fixtures or loopback. Live smoke tests require explicit network
 configuration and a separate output directory. Report the number of assets,
-duration, observed gaps, host resources and output size. Public release and
-external contributions are pending a license decision.
+duration, observed gaps, host resources and output size.
+
+This project uses the [MIT License](LICENSE).

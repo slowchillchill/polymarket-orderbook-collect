@@ -58,4 +58,6 @@ The CLI uses explicit transport settings. Configure a required SOCKS5h proxy **b
 - [Performance](docs/performance.md) and [validation](docs/acceptance.md)
 - [Contributing](CONTRIBUTING.md)
 
-Local release candidate. No license has been selected. Public distribution is pending review.
+## License
+
+This project is licensed under the [MIT License](LICENSE).

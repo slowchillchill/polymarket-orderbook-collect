@@ -55,4 +55,6 @@ pm-collect index rebuild ./data
 
 参见[配置](docs/configuration.md)、[数据格式](docs/data-format.md)、[恢复](docs/recovery.md)、[性能](docs/performance.md)和[验证记录](docs/acceptance.md)。
 
-本地候选版本尚未确定许可证，也未公开发布。
+## 开源许可证
+
+本项目采用 [MIT 许可证](LICENSE)。

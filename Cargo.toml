@@ -2,6 +2,7 @@
 name = "polymarket-orderbook-collect"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Collect and archive public Polymarket order book data"
 default-run = "pm-collect"
 publish = false

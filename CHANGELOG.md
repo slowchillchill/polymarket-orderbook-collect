@@ -1,7 +1,8 @@
 # Changelog
 
-## 0.1.0 — local release candidate
+## 0.1.0 — release candidate
 
+- Adopt the [MIT License](LICENSE).
 - Discover a market, an event, a recurring series, a tag, sports markets and
   custom selection rules. Preview combined scopes.
 - Record grouped order book updates and snapshots, optionally with raw
